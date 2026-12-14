@@ -66,6 +66,29 @@ Set `VITE_API_BASE_URL=http://localhost:8000` in the frontend environment for lo
 - `GET /api/ais/features` — exact AIS feature order.
 - `POST /api/ais/score-track` — JSON body with `pings` (raw rows) or `features` (N×11).
 - `POST /api/trajectory/predict` — JSON body with `history` containing exactly 8 chronological pings; optional `actual_next`.
+
+Example AIS body (timestamps should be ISO-8601; include all raw fields):
+
+```json
+{
+  "pings": [
+    {
+      "mmsi": "123456789",
+      "timestamp": "2020-07-25T15:26:22Z",
+      "latitude": -20.44,
+      "longitude": 57.74,
+      "speed": 1.7,
+      "course": 246,
+      "rot": 0,
+      "msg_type": 1,
+      "status": 0,
+      "accuracy": 1
+    }
+  ]
+}
+```
+
+Example trajectory body: send exactly eight chronological records with `latitude`, `longitude`, `speed`, `course`, `rot`, and optionally `timestamp` in each record. The model refuses coordinates outside its Mauritius AOI.
 - `GET /api/vessels` and `GET /api/drift` — synthetic demonstration data only.
 
 Every model route shares the same Render lock. If another model run is active, the API returns HTTP 429. The current React screen is wired to SAR upload; AIS and trajectory are exposed as backend API routes but still need their live-data UI workflow.
