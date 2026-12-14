@@ -32,9 +32,9 @@ def _endpoint_config():
 
 @lru_cache(maxsize=1)
 def _client():
-    return httpx.Client(
+    return httpx.AsyncClient(
         timeout=httpx.Timeout(90.0, connect=15.0),
-        limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
+        limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
         follow_redirects=True,
     )
 
@@ -48,12 +48,12 @@ def _decode_png(value: str, field: str) -> np.ndarray:
     except Exception as exc:
         raise RuntimeError(f"Cloud model returned an invalid {field} PNG.") from exc
 
-def predict(image: Image.Image):
+async def predict(image: Image.Image):
     endpoint, token = _endpoint_config()
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
     image_payload = base64.b64encode(buffer.getvalue()).decode("ascii")
-    response = _client().post(
+    response = await _client().post(
         endpoint,
         json={"inputs": image_payload},
         headers={
