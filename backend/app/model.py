@@ -52,12 +52,13 @@ def predict(image: Image.Image):
     endpoint, token = _endpoint_config()
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
+    image_payload = base64.b64encode(buffer.getvalue()).decode("ascii")
     response = _client().post(
         endpoint,
-        content=buffer.getvalue(),
+        json={"inputs": image_payload},
         headers={
             "Authorization": f"Bearer {token}",
-            "Content-Type": "image/png",
+            "Content-Type": "application/json",
             "Accept": "application/json",
         },
     )
