@@ -3,6 +3,8 @@ import base64
 import json
 import os
 import io
+import logging
+import re
 
 import httpx
 from PIL import Image
@@ -10,6 +12,7 @@ from PIL import Image
 MODEL_ID = "@cf/meta/llama-3.2-11b-vision-instruct"
 DEVICE = "cloudflare_workers_ai"
 MODEL_SIZE = 512
+logger = logging.getLogger("oiltrace.model")
 CLASS_NAMES = ["not_assessed", "possible_oil_slick"]
 
 
@@ -75,38 +78,44 @@ async def _run(messages, image_data=None, max_tokens=700):
 
 
 def _json_from_text(text):
+    """Extract the first complete JSON object and tolerate trailing commas."""
     cleaned = text.strip().lstrip("\ufeff")
-    if cleaned.startswith("```"):
-        cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-    start, end = cleaned.find("{"), cleaned.rfind("}")
-    if start < 0 or end <= start:
-        raise RuntimeError("AI response did not contain valid JSON.")
-    try:
-        parsed = json.loads(cleaned[start:end + 1])
-    except json.JSONDecodeError as exc:
-        raise RuntimeError("AI response JSON could not be parsed.") from exc
-    if not isinstance(parsed, dict):
-        raise RuntimeError("AI response JSON must be an object.")
-    return parsed
+    cleaned = re.sub(r"^\s*\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60\s*$", "", cleaned, flags=re.IGNORECASE)
+    decoder = json.JSONDecoder()
+    for start, char in enumerate(cleaned):
+        if char != "{":
+            continue
+        candidate = cleaned[start:]
+        for attempt in (candidate, re.sub(r",\s*([}\]])", r"\1", candidate)):
+            try:
+                parsed, _ = decoder.raw_decode(attempt)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+    raise RuntimeError("AI response did not contain a complete valid JSON object.")
 
 
 async def _parse_or_repair(raw, schema_description):
-    """Retry formatting once; never treat free-form prose as verified analysis."""
+    """Repair malformed output once; provider failures propagate to the API."""
     try:
         return _json_from_text(raw)
     except RuntimeError:
+        logger.warning("Unparseable model output (first 600 chars): %s", raw[:600].replace("\n", " "))
         repair_prompt = (
-            "Convert the content below into exactly one valid JSON object. "
-            "Do not add facts, explanations, markdown, or code fences. "
-            f"Required schema: {schema_description}\n"
-            "If a value is absent from the source, use an empty array, null, or a cautious "
-            "uncertainty statement as appropriate.\nSOURCE:\n" + raw[:5000]
+            "Convert the source into exactly one valid JSON object. "
+            "Do not add facts or explanations. Do not use markdown. "
+            f"Required schema: {schema_description}\nSOURCE:\n{raw[:5000]}"
         )
         repaired = await _run([
-            {"role": "system", "content": "You are a strict JSON formatter. Output only valid JSON."},
+            {"role": "system", "content": "Return exactly one valid JSON object and nothing else."},
             {"role": "user", "content": repair_prompt},
-        ], max_tokens=500)
-        return _json_from_text(repaired)
+        ], max_tokens=700)
+        try:
+            return _json_from_text(repaired)
+        except RuntimeError as exc:
+            logger.warning("JSON repair also failed (first 600 chars): %s", repaired[:600].replace("\n", " "))
+            raise RuntimeError("Cloud AI returned output that could not be parsed, including after repair.") from exc
 
 
 def _string_list(value, limit=8):
@@ -125,10 +134,8 @@ async def analyze_image(image: Image.Image):
         "Be cautious: dark patches may be look-alikes such as low wind, currents, rain cells, "
         "biogenic films, or sensor artefacts. Do not infer coordinates, area, vessel identity, "
         "source, or causation. Output exactly one JSON object, with no preamble or markdown, "
-        "using this exact shape: "
-        '{"classification":"inconclusive","confidence_percent":0,'
-        '"visual_observations":[],"look_alikes_and_uncertainties":[],'
-        '"recommended_validation":[],"operational_warning":"AI screening only; independent validation required."}. '
+        "Return these fields: classification, confidence_percent, visual_observations, "
+        "look_alikes_and_uncertainties, recommended_validation, operational_warning. "
         "classification must be one of possible_oil_slick, no_clear_visual_evidence, inconclusive. "
         "confidence_percent must be an integer from 0 to 100 and represents visual confidence only. "
         "Treat this as screening, not a scientific detection."
@@ -137,31 +144,30 @@ async def analyze_image(image: Image.Image):
         {"role": "system", "content": "You are a cautious remote-sensing screening assistant. Never invent evidence. Return valid JSON only."},
         {"role": "user", "content": instruction},
     ]
-    raw = await _run(messages, image_data=f"data:image/jpeg;base64,{encoded}", max_tokens=650)
+    raw = await _run(messages, image_data=f"data:image/jpeg;base64,{encoded}", max_tokens=900)
     schema = (
         '{"classification":"possible_oil_slick|no_clear_visual_evidence|inconclusive",'
         '"confidence_percent":0,"visual_observations":[],"look_alikes_and_uncertainties":[],'
         '"recommended_validation":[],"operational_warning":"..."}'
     )
-    try:
-        result = await _parse_or_repair(raw, schema)
-    except RuntimeError:
-        result = {
-            "classification": "inconclusive",
-            "confidence_percent": 0,
-            "visual_observations": [],
-            "look_alikes_and_uncertainties": ["The model did not return machine-readable analysis."],
-            "recommended_validation": ["Retry the analysis or validate the image with an independent remote-sensing workflow."],
-            "operational_warning": "AI output formatting failed. No oil-slick determination was made.",
-        }
+    result = await _parse_or_repair(raw, schema)
 
     allowed = {"possible_oil_slick", "no_clear_visual_evidence", "inconclusive"}
-    classification = result.get("classification")
-    if classification not in allowed:
-        classification = "inconclusive"
+    raw_classification = str(result.get("classification", "inconclusive")).strip().lower().replace("-", "_").replace(" ", "_")
+    aliases = {
+        "possible_oil_slick": "possible_oil_slick",
+        "possible_slick": "possible_oil_slick",
+        "oil_slick": "possible_oil_slick",
+        "no_clear_visual_evidence": "no_clear_visual_evidence",
+        "no_oil_detected": "no_clear_visual_evidence",
+        "inconclusive": "inconclusive",
+    }
+    classification = aliases.get(raw_classification, "inconclusive")
     confidence = result.get("confidence_percent", 0)
     try:
-        confidence = max(0, min(100, int(confidence)))
+        if isinstance(confidence, str):
+            confidence = confidence.strip().replace("%", "")
+        confidence = max(0, min(100, int(float(confidence))))
     except (ValueError, TypeError):
         confidence = 0
     return {
@@ -194,16 +200,7 @@ async def analyze_records(task, payload):
         {"role": "system", "content": "You are a cautious maritime data analyst. Never infer culpability from proximity alone. Output valid JSON only."},
         {"role": "user", "content": prompt},
     ], max_tokens=650)
-    try:
-        analysis = await _parse_or_repair(raw, schema)
-    except RuntimeError:
-        analysis = {
-            "observations": [],
-            "anomalies": [],
-            "uncertainties": ["The model did not return machine-readable analysis."],
-            "recommended_checks": ["Retry the request or validate the input with an independent workflow."],
-            "conclusion": "Inconclusive: AI output formatting failed; no determination was made.",
-        }
+    analysis = await _parse_or_repair(raw, schema)
     return {
         "analysis": analysis,
         "model": MODEL_ID,
