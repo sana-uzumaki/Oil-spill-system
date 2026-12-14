@@ -7,7 +7,7 @@ import {
   Popup,
 } from "react-leaflet";
 
-const API = (import.meta.env.VITE_API_BASE_URL || "http://localhost:8000").replace(/\/$/, "");
+const API = (import.meta.env.VITE_API_BASE_URL || "https://oil-spill-system-tqn9.onrender.com").replace(/\/$/, "");
 
 function mediaUrl(path) {
   if (!path) return "";
