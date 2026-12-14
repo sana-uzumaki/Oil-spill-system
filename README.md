@@ -110,7 +110,7 @@ The Render requirements intentionally contain only FastAPI, Uvicorn, multipart p
 - The current frontend still displays demonstration origin, drift and vessel candidates; these are not derived from SAR imagery or live AIS.
 - AIS performance is precision-heavy (reported precision 0.930, recall 0.408). A flag nominates a ping for review; an unflagged ping is not an all-clear.
 - The trajectory model is regional: predictions outside its Mauritius AOI are refused.
-- Grok or another general-purpose language model may explain results for analysts, but must not replace the trained segmentation, anomaly or trajectory checkpoints.
+- Grok is not wired into this deployment yet. If added, it will only explain completed model outputs for analysts; it must never replace the trained segmentation, anomaly or trajectory checkpoints.
 
 ## SAR checkpoint validation warning
 
