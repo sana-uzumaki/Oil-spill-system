@@ -92,9 +92,14 @@ async def predict(image: Image.Image):
     return labels, oil_probs, oil_mask
 
 
-async def score_ais(features):
-    """Send an already engineered N×11 matrix in the model's exact feature order."""
-    return await _call_endpoint({"task": "ais", "features": features})
+async def score_ais(features=None, pings=None):
+    """Send either raw AIS pings or an engineered N×11 matrix."""
+    payload = {"task": "ais"}
+    if features is not None:
+        payload["features"] = features
+    else:
+        payload["pings"] = pings
+    return await _call_endpoint(payload)
 
 
 async def predict_trajectory(history, actual_next=None):
