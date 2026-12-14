@@ -50,15 +50,18 @@ def _decode_png(value: str, field: str) -> np.ndarray:
 
 async def _call_endpoint(payload: dict) -> dict:
     endpoint, token = _endpoint_config()
-    response = await _client().post(
-        endpoint,
-        json=payload,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-    )
+    try:
+        response = await _client().post(
+            endpoint,
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
+    except httpx.HTTPError as exc:
+        raise RuntimeError("Hugging Face endpoint request failed or timed out.") from exc
     if response.status_code >= 400:
         excerpt = response.text[:500].replace("\n", " ")
         raise RuntimeError(f"Hugging Face endpoint returned HTTP {response.status_code}: {excerpt}")
