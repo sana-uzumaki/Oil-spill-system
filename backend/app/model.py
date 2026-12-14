@@ -2,11 +2,10 @@
 import base64
 import json
 import os
+import io
 
 import httpx
-import numpy as np
 from PIL import Image
-import io
 
 MODEL_ID = "@cf/meta/llama-3.2-11b-vision-instruct"
 DEVICE = "cloudflare_workers_ai"
@@ -59,16 +58,44 @@ async def _run(messages, image_data=None, max_tokens=700):
 
 
 def _json_from_text(text):
-    cleaned = text.strip()
+    cleaned = text.strip().lstrip("\ufeff")
     if cleaned.startswith("```"):
         cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
     start, end = cleaned.find("{"), cleaned.rfind("}")
     if start < 0 or end <= start:
         raise RuntimeError("AI response did not contain valid JSON.")
     try:
-        return json.loads(cleaned[start:end + 1])
+        parsed = json.loads(cleaned[start:end + 1])
     except json.JSONDecodeError as exc:
         raise RuntimeError("AI response JSON could not be parsed.") from exc
+    if not isinstance(parsed, dict):
+        raise RuntimeError("AI response JSON must be an object.")
+    return parsed
+
+
+async def _parse_or_repair(raw, schema_description):
+    """Retry formatting once; never treat free-form prose as verified analysis."""
+    try:
+        return _json_from_text(raw)
+    except RuntimeError:
+        repair_prompt = (
+            "Convert the content below into exactly one valid JSON object. "
+            "Do not add facts, explanations, markdown, or code fences. "
+            f"Required schema: {schema_description}\n"
+            "If a value is absent from the source, use an empty array, null, or a cautious "
+            "uncertainty statement as appropriate.\nSOURCE:\n" + raw[:5000]
+        )
+        repaired = await _run([
+            {"role": "system", "content": "You are a strict JSON formatter. Output only valid JSON."},
+            {"role": "user", "content": repair_prompt},
+        ], max_tokens=500)
+        return _json_from_text(repaired)
+
+
+def _string_list(value, limit=8):
+    if not isinstance(value, list):
+        return []
+    return [str(item)[:300] for item in value[:limit] if isinstance(item, (str, int, float))]
 
 
 async def analyze_image(image: Image.Image):
@@ -78,22 +105,40 @@ async def analyze_image(image: Image.Image):
     encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
     instruction = (
         "Assess this uploaded satellite image for visual evidence consistent with an oil slick. "
-        "Do not claim certainty: dark patches may be look-alikes such as low wind, currents, "
-        "rain cells, biogenic films, or sensor artefacts. Do not infer coordinates, area, vessel "
-        "identity, source, or causation. Return ONLY JSON with keys: "
-        "classification (one of possible_oil_slick, no_clear_visual_evidence, inconclusive), "
-        "confidence_percent (integer 0-100, visual confidence only), "
-        "visual_observations (array of short strings), "
-        "look_alikes_and_uncertainties (array of strings), "
-        "recommended_validation (array of strings), "
-        "operational_warning (string). Treat this as screening, not a scientific detection."
+        "Be cautious: dark patches may be look-alikes such as low wind, currents, rain cells, "
+        "biogenic films, or sensor artefacts. Do not infer coordinates, area, vessel identity, "
+        "source, or causation. Output exactly one JSON object, with no preamble or markdown, "
+        "using this exact shape: "
+        '{"classification":"inconclusive","confidence_percent":0,'
+        '"visual_observations":[],"look_alikes_and_uncertainties":[],'
+        '"recommended_validation":[],"operational_warning":"AI screening only; independent validation required."}. '
+        "classification must be one of possible_oil_slick, no_clear_visual_evidence, inconclusive. "
+        "confidence_percent must be an integer from 0 to 100 and represents visual confidence only. "
+        "Treat this as screening, not a scientific detection."
     )
     messages = [
-        {"role": "system", "content": "You are a cautious remote-sensing screening assistant. Never invent evidence."},
+        {"role": "system", "content": "You are a cautious remote-sensing screening assistant. Never invent evidence. Return valid JSON only."},
         {"role": "user", "content": instruction},
     ]
     raw = await _run(messages, image_data=f"data:image/jpeg;base64,{encoded}", max_tokens=650)
-    result = _json_from_text(raw)
+    schema = (
+        '{"classification":"possible_oil_slick|no_clear_visual_evidence|inconclusive",'
+        '"confidence_percent":0,"visual_observations":[],"look_alikes_and_uncertainties":[],'
+        '"recommended_validation":[],"operational_warning":"..."}'
+    )
+    try:
+        result = await _parse_or_repair(raw, schema)
+    except RuntimeError:
+        # Fail closed: a formatting failure must not be presented as a detection.
+        result = {
+            "classification": "inconclusive",
+            "confidence_percent": 0,
+            "visual_observations": [],
+            "look_alikes_and_uncertainties": ["The model did not return machine-readable analysis."],
+            "recommended_validation": ["Retry the analysis or validate the image with an independent remote-sensing workflow."],
+            "operational_warning": "AI output formatting failed. No oil-slick determination was made.",
+        }
+
     allowed = {"possible_oil_slick", "no_clear_visual_evidence", "inconclusive"}
     classification = result.get("classification")
     if classification not in allowed:
@@ -106,9 +151,9 @@ async def analyze_image(image: Image.Image):
     return {
         "classification": classification,
         "confidence_percent": confidence,
-        "visual_observations": result.get("visual_observations", [])[:8],
-        "look_alikes_and_uncertainties": result.get("look_alikes_and_uncertainties", [])[:8],
-        "recommended_validation": result.get("recommended_validation", [])[:8],
+        "visual_observations": _string_list(result.get("visual_observations")),
+        "look_alikes_and_uncertainties": _string_list(result.get("look_alikes_and_uncertainties")),
+        "recommended_validation": _string_list(result.get("recommended_validation")),
         "operational_warning": str(result.get("operational_warning", "AI screening only; independent validation required."))[:700],
         "model": MODEL_ID,
         "provider": "Cloudflare Workers AI",
@@ -118,20 +163,33 @@ async def analyze_image(image: Image.Image):
 
 async def analyze_records(task, payload):
     safe_payload = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    schema = (
+        '{"observations":[],"anomalies":[],"uncertainties":[],'
+        '"recommended_checks":[],"conclusion":"..."}'
+    )
     prompt = (
         f"Task: {task}. Analyze the supplied maritime data conservatively. "
         "Do not invent vessel identities, spill coordinates, causal links, or missing measurements. "
         "Separate observations, hypotheses, uncertainty, and recommended validation. "
-        "Return concise JSON with keys observations (array), anomalies (array), "
-        "uncertainties (array), recommended_checks (array), conclusion (string). "
+        f"Return exactly one valid JSON object matching this schema: {schema}. "
         f"Input data: {safe_payload}"
     )
     raw = await _run([
-        {"role": "system", "content": "You are a cautious maritime data analyst. Never infer culpability from proximity alone."},
+        {"role": "system", "content": "You are a cautious maritime data analyst. Never infer culpability from proximity alone. Output valid JSON only."},
         {"role": "user", "content": prompt},
     ], max_tokens=650)
+    try:
+        analysis = await _parse_or_repair(raw, schema)
+    except RuntimeError:
+        analysis = {
+            "observations": [],
+            "anomalies": [],
+            "uncertainties": ["The model did not return machine-readable analysis."],
+            "recommended_checks": ["Retry the request or validate the input with an independent workflow."],
+            "conclusion": "Inconclusive: AI output formatting failed; no determination was made.",
+        }
     return {
-        "analysis": _json_from_text(raw),
+        "analysis": analysis,
         "model": MODEL_ID,
         "provider": "Cloudflare Workers AI",
     }
