@@ -65,7 +65,7 @@ def health():
         "inference": "huggingface_endpoint",
         "endpoint_configured": configured,
         "device": str(DEVICE),
-        "model": "POSEatSea cloud segmentation endpoint",
+        "models": ["sar", "ais", "trajectory"],
         "max_concurrent_inference": 1,
         "inference_busy": INFERENCE_LOCK.locked(),
         "runtime": "lightweight_cloud_proxy",
