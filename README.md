@@ -38,7 +38,7 @@ The AIS scaler is mandatory. The AIS feature order is `speed, course, rot, msg_t
    - `CORS_ORIGINS`: comma-separated exact frontend origins.
 5. Never put `HF_TOKEN` in frontend code or commit it to Git.
 
-The cloud handler holds only one model in memory at a time. It switches models on demand, applies strict checkpoint loading, and rejects overlapping requests. Cloud endpoint RAM still needs to be selected for PyTorch + the SAR MiT-B2 model; the 512 MB limit applies to Render, not to the Hugging Face machine.
+The cloud handler holds only one model in memory at a time. It switches models on demand, applies strict checkpoint loading, and rejects overlapping requests. Start with a 2 GB CPU endpoint for the cloud worker; this is a conservative deployment target, not a measured minimum for the new lazy-loading handler. The 512 MB limit applies to Render, not to the Hugging Face machine. Hugging Face endpoint compute may incur charges.
 
 ## Local development
 
