@@ -178,7 +178,7 @@ class EndpointHandler:
             for original_index, ping in indexed:
                 required = ("speed", "course", "rot", "msg_type", "status", "accuracy", "latitude", "longitude")
                 if any(k not in ping for k in required):
-                    raise ValueError("Raw AIS pings require mmsi, speed, course, rot, msg_type, status, accuracy, latitude and longitude.")
+                    raise ValueError("Raw AIS pings require speed, course, rot, msg_type, status, accuracy, latitude and longitude.")
                 vessel = str(ping.get("mmsi", "0"))
                 current = {k: float(ping[k]) for k in required}
                 prior = previous.get(vessel)
@@ -216,6 +216,7 @@ class EndpointHandler:
             severity = "normal" if not flagged else ("critical" if ratio >= 5 else "high" if ratio >= 2 else "elevated")
             top = int(errors[i].argmax())
             results.append({
+                "ping_index": i,
                 "score": round(float(score), 6),
                 "is_anomaly": flagged,
                 "severity": severity,
