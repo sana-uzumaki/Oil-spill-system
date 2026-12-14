@@ -6,7 +6,7 @@ import os
 from datetime import datetime, timezone
 
 from PIL import Image, UnidentifiedImageError
-from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 from .model import analyze_image, analyze_records, MODEL_ID, DEVICE
@@ -69,6 +69,39 @@ def root():
     return {"name": "OILTRACE API", "status": "online", "health": "/api/health", "docs": "/docs"}
 
 
+@app.head("/")
+def root_head():
+    # Render and uptime probes commonly issue HEAD /; keep the root probe healthy.
+    return Response(status_code=200)
+
+
+@app.get("/api")
+def api_index():
+    return {
+        "name": "OILTRACE API",
+        "version": app.version,
+        "endpoints": {
+            "health": "GET /api/health",
+            "image_analysis": "POST /api/analyze (also POST /api/analysis)",
+            "ais_features": "GET /api/ais/features",
+            "ais_scoring": "POST /api/ais/score-track",
+            "trajectory": "POST /api/trajectory/predict",
+            "docs": "GET /docs",
+        },
+    }
+
+
+@app.get("/api/analysis")
+def analysis_route_info():
+    # Explain the supported POST operation instead of returning a confusing 404.
+    return {
+        "endpoint": "POST /api/analysis",
+        "canonical_endpoint": "POST /api/analyze",
+        "method": "POST",
+        "upload_field": "file",
+    }
+
+
 @app.get("/api/health")
 def health():
     configured = bool(os.getenv("CLOUDFLARE_ACCOUNT_ID") and os.getenv("CLOUDFLARE_API_TOKEN"))
@@ -105,6 +138,7 @@ async def _run_guarded(request, operation):
 
 
 @app.post("/api/analyze")
+@app.post("/api/analysis", include_in_schema=False)
 async def analyze(request: Request, file: UploadFile = File(...)):
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="Please upload a satellite image.")
