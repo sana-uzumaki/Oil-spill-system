@@ -1,115 +1,63 @@
-# OILTRACE — SIH NTRO Oil Spill Intelligence Console
+# OILTRACE — Oil Spill Intelligence Console
 
-Full-stack React + FastAPI prototype for:
-1. Uploading a satellite/SAR image.
-2. Running an existing pretrained oil-spill segmentation checkpoint.
-3. Returning an oil mask + overlay + area/confidence estimates.
-4. Displaying the result on an operational dashboard.
-5. Ranking candidate vessels using a transparent AIS correlation score.
+React + FastAPI prototype for satellite-image oil-spill analysis and maritime investigation.
 
-## Existing model used
+## Architecture
+- React/Vite frontend.
+- Small FastAPI API on Render.
+- Cloud inference through a private Hugging Face Inference Endpoint.
+- No PyTorch, torchvision, segmentation-models-pytorch, or model checkpoint is loaded on Render.
 
-The backend is wired to the POSEatSea SAR checkpoint:
+The API forwards uploaded image bytes to the configured Hugging Face endpoint. The endpoint must run the trained oil-spill segmentation model and return the mask contract below. Model RAM and inference compute stay off the 512 MB Render service.
 
-- Hugging Face repository: `23f2003521/poseatsea-weights`
-- File: `best_sar_model.pth`
-- Architecture: U-Net + MiT-B2 encoder
-- 5 classes
-- Required inference size: 512×512
+## Hugging Face endpoint setup
+1. Deploy a compatible oil-spill segmentation model as a Hugging Face Inference Endpoint. It must use the checkpoint architecture and preprocessing expected by that model.
+2. Configure its custom handler to accept an image request (Content-Type: image/png) and return JSON with:
+   - mask_png_base64: base64-encoded grayscale PNG; non-zero pixels indicate oil.
+   - confidence_png_base64: optional base64-encoded grayscale PNG; 0–255 represents oil confidence.
+3. Set these Render environment variables:
+   - HF_ENDPOINT_URL: HTTPS URL of the deployed endpoint.
+   - HF_TOKEN: Hugging Face token with permission to call the endpoint.
+   - CORS_ORIGINS: comma-separated exact frontend origins.
+4. Never put HF_TOKEN in frontend code or commit it to Git.
 
-The model is downloaded automatically on first inference into `backend/models/`.
+A live endpoint and valid token are required for analysis. The backend returns a clear configuration error if endpoint settings are missing.
 
-This is deliberately kept as an adapter so you can replace the checkpoint later without changing the React UI.
+## Local development
+Backend:
 
-## Requirements
+    cd backend
+    python -m venv .venv
+    source .venv/bin/activate
+    pip install -r requirements.txt
+    uvicorn app.main:app --reload --port 8000
 
-- Python 3.10+
-- Node.js 18+
-- 4 GB+ RAM recommended
-- NVIDIA GPU recommended for fast inference, but CPU is supported
-- Internet connection on first model download
+Frontend:
 
-## Backend
+    cd frontend
+    npm install
+    npm run dev
 
-```bash
-cd backend
-python -m venv .venv
-
-# Linux/macOS
-source .venv/bin/activate
-
-# Windows
-# .venv\\Scripts\\activate
-
-pip install -r requirements.txt
-uvicorn app.main:app --reload --port 8000
-```
-
-## Frontend
-
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
-Open:
-
-http://localhost:5173
-
-## Model notes
-
-The checkpoint is expected to work with the exact 512×512 input size. Do not silently change that size.
-
-If the checkpoint architecture in your downloaded version differs, the only file that normally needs modification is:
-
-`backend/app/model.py`
-
-The web application itself does not depend on the model implementation.
+Set VITE_API_BASE_URL=http://localhost:8000 in the frontend environment for local development.
 
 ## API
+- GET / — service information.
+- GET /api/health — health and inference configuration status.
+- POST /api/analyze — multipart upload with field name file.
+- GET /api/vessels — synthetic demonstration AIS candidates.
+- GET /api/drift — synthetic demonstration drift path.
 
-### Health
+## Deployment
+Render start command:
 
-GET `/api/health`
+    uvicorn app.main:app --host 0.0.0.0 --port $PORT
 
-### Analyze satellite image
+Set the Render health check path to /api/health.
 
-POST `/api/analyze`
+The Render API only handles image validation, HTTPS forwarding, and mask rendering. Cloud endpoint cost, availability, latency, and cold starts depend on the Hugging Face endpoint plan and hardware.
 
-Multipart form field:
-
-`file`
-
-Response includes:
-
-- oil confidence
-- oil pixel ratio
-- estimated area (unavailable unless georeferencing is provided)
-- mask image URL
-- overlay image URL
-- class distribution
-
-### AIS candidate ranking demo
-
-GET `/api/vessels`
-
-This endpoint currently generates deterministic demonstration AIS candidates. Replace the service with your historical AIS database/API when available.
-
-## Important
-
-The displayed vessel score is an investigation aid, not proof that a vessel caused a spill.
-
-The satellite segmentation model also detects visual patterns that can have look-alikes. Human/analyst review and additional evidence are required for operational attribution.
-
-## Configuration for local and deployed environments
-
-The frontend reads the backend base URL from `VITE_API_BASE_URL`. Set this variable in your local frontend environment (for example, `.env.local`) or in your frontend hosting provider before building. If it is not set, the app uses `http://localhost:8000`.
-
-The backend reads allowed browser origins from `CORS_ORIGINS`, as a comma-separated list. Set it in your backend environment or hosting dashboard to the exact deployed frontend origin(s), for example `https://your-frontend.example`. The local development origins are used by default.
-
-## Analysis limitations
-
-- The API returns oil-pixel ratio, not square kilometres. A reliable area estimate requires georeferenced imagery and a known ground sampling distance.
-- The displayed origin, drift path and vessel candidates are demonstration data. They are not derived from the uploaded image or a live AIS feed.
-- Do not use demo vessel scores for operational attribution.
+## Important limitations
+- The endpoint model must be trained and validated for the actual input imagery (for example, Sentinel-1 VV/VH SAR). An ordinary vision/chat model such as Grok can describe an image but does not replace pixel-level segmentation.
+- The API does not estimate square kilometres without georeferencing and ground sampling distance.
+- Origin, drift and vessel candidates remain demonstration data; they are not derived from the image or live AIS.
+- Predictions require human review and are not proof of an oil spill or vessel responsibility.
