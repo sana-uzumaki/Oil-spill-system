@@ -11,15 +11,16 @@ React + FastAPI prototype for satellite-image oil-spill analysis and maritime in
 The API forwards uploaded image bytes to the configured Hugging Face endpoint. The endpoint must run the trained oil-spill segmentation model and return the mask contract below. Model RAM and inference compute stay off the 512 MB Render service.
 
 ## Hugging Face endpoint setup
-1. Deploy a compatible oil-spill segmentation model as a Hugging Face Inference Endpoint. It must use the checkpoint architecture and preprocessing expected by that model.
-2. Configure its custom handler to accept an image request (Content-Type: image/png) and return JSON with:
+1. Open the Hugging Face model repository that contains best_sar_model.pth (currently 23f2003521/poseatsea-weights).
+2. Copy huggingface_endpoint/handler.py and huggingface_endpoint/requirements.txt from this GitHub repository into the root of that Hugging Face model repository, alongside best_sar_model.pth. Keep the checkpoint file name unchanged.
+3. Create a Hugging Face Inference Endpoint from that model repository and select the custom handler deployment option. The handler accepts JSON with a base64 PNG in the inputs field and returns JSON with:
    - mask_png_base64: base64-encoded grayscale PNG; non-zero pixels indicate oil.
    - confidence_png_base64: optional base64-encoded grayscale PNG; 0–255 represents oil confidence.
-3. Set these Render environment variables:
+4. Set these Render environment variables:
    - HF_ENDPOINT_URL: HTTPS URL of the deployed endpoint.
    - HF_TOKEN: Hugging Face token with permission to call the endpoint.
    - CORS_ORIGINS: comma-separated exact frontend origins.
-4. Never put HF_TOKEN in frontend code or commit it to Git.
+5. Never put HF_TOKEN in frontend code or commit it to Git.
 
 A live endpoint and valid token are required for analysis. The backend returns a clear configuration error if endpoint settings are missing.
 
