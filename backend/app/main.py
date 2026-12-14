@@ -7,11 +7,11 @@ import uuid
 
 import numpy as np
 from PIL import Image, ImageDraw, UnidentifiedImageError
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from .model import predict, CLASS_NAMES, MODEL_SIZE, DEVICE
+from .model import predict, score_ais, predict_trajectory, CLASS_NAMES, MODEL_SIZE, DEVICE
 from .services import vessel_candidates, drift_track
 
 BASE = Path(__file__).resolve().parent.parent
@@ -176,6 +176,65 @@ async def analyze(file: UploadFile = File(...)):
             "mask_url": f"/media/{mask_path.name}",
             "overlay_url": f"/media/{overlay_path.name}",
         }
+    finally:
+        INFERENCE_LOCK.release()
+
+
+@app.get("/api/ais/features")
+def ais_features():
+    return {
+        "feature_order": [
+            "speed", "course", "rot", "msg_type", "status", "accuracy",
+            "course_diff", "rot_diff", "speed_diff", "lat_diff", "long_diff",
+        ],
+        "note": "Raw AIS pings are accepted by /api/ais/score-track; differences are derived per MMSI and the matching StandardScaler is applied in the cloud.",
+    }
+
+
+@app.post("/api/ais/score-track")
+async def ais_score_track(payload: dict = Body(...)):
+    pings = payload.get("pings")
+    features = payload.get("features")
+    if not pings and features is None:
+        raise HTTPException(status_code=400, detail="Provide raw pings or an 11-feature matrix.")
+    if INFERENCE_LOCK.locked():
+        raise HTTPException(
+            status_code=429,
+            detail="Another model run is already in progress. Please wait and retry.",
+            headers={"Retry-After": "5"},
+        )
+    await INFERENCE_LOCK.acquire()
+    try:
+        result = await score_ais(features if features is not None else {"pings": pings})
+        return result
+    except RuntimeError as exc:
+        logger.exception("Cloud AIS inference failed")
+        raise HTTPException(status_code=502, detail="Cloud AIS inference failed.") from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        INFERENCE_LOCK.release()
+
+
+@app.post("/api/trajectory/predict")
+async def trajectory_predict(payload: dict = Body(...)):
+    history = payload.get("history")
+    if not isinstance(history, list) or len(history) != 8:
+        raise HTTPException(status_code=400, detail="Provide exactly 8 chronological AIS pings.")
+    if INFERENCE_LOCK.locked():
+        raise HTTPException(
+            status_code=429,
+            detail="Another model run is already in progress. Please wait and retry.",
+            headers={"Retry-After": "5"},
+        )
+    await INFERENCE_LOCK.acquire()
+    try:
+        return await predict_trajectory(history, payload.get("actual_next"))
+    except RuntimeError as exc:
+        logger.exception("Cloud trajectory inference failed")
+        raise HTTPException(status_code=502, detail="Cloud trajectory inference failed.") from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     finally:
         INFERENCE_LOCK.release()
 
