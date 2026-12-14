@@ -1,4 +1,5 @@
 from pathlib import Path
+import asyncio
 import io
 import logging
 import os
@@ -17,7 +18,11 @@ BASE = Path(__file__).resolve().parent.parent
 OUTPUTS = BASE / "outputs"
 OUTPUTS.mkdir(exist_ok=True)
 
-MAX_UPLOAD_BYTES = 30 * 1024 * 1024
+MAX_UPLOAD_BYTES = 8 * 1024 * 1024
+MAX_IMAGE_PIXELS = 16_000_000
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+# One process-wide inference slot shared by every model route.
+INFERENCE_LOCK = asyncio.Lock()
 DEFAULT_ORIGIN = {"lat": 10.50, "lon": 72.50}
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("oiltrace.api")
@@ -61,6 +66,9 @@ def health():
         "endpoint_configured": configured,
         "device": str(DEVICE),
         "model": "POSEatSea cloud segmentation endpoint",
+        "max_concurrent_inference": 1,
+        "inference_busy": INFERENCE_LOCK.locked(),
+        "runtime": "lightweight_cloud_proxy",
     }
 
 
@@ -96,69 +104,80 @@ async def analyze(file: UploadFile = File(...)):
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="Please upload an image file.")
 
-    raw = await file.read(MAX_UPLOAD_BYTES + 1)
-    if not raw:
-        raise HTTPException(status_code=400, detail="The uploaded file is empty.")
-    if len(raw) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Image is larger than 30 MB.")
-
-    try:
-        with Image.open(io.BytesIO(raw)) as source:
-            source.verify()
-        with Image.open(io.BytesIO(raw)) as source:
-            image = source.convert("RGB")
-    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
-        raise HTTPException(status_code=400, detail="The uploaded file is not a valid, supported image.")
-
-    job_id = uuid.uuid4().hex[:10]
-    try:
-        labels, oil_probs, oil_mask = predict(image)
-    except RuntimeError as exc:
-        logger.exception("Cloud inference configuration/upstream error for job %s", job_id)
-        missing_config = "not configured" in str(exc).lower()
+    # Reject overlapping runs rather than allowing concurrent RAM/CPU spikes.
+    if INFERENCE_LOCK.locked():
         raise HTTPException(
-            status_code=503 if missing_config else 502,
-            detail="Cloud inference is not configured." if missing_config
-            else f"Cloud inference provider failed (reference: {job_id}).",
-        ) from exc
-    except Exception as exc:
-        logger.exception("Unexpected inference error for job %s", job_id)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Unexpected analysis error (reference: {job_id}).",
-        ) from exc
+            status_code=429,
+            detail="Another model run is already in progress. Please wait and retry.",
+            headers={"Retry-After": "5"},
+        )
+    await INFERENCE_LOCK.acquire()
+    try:
+        raw = await file.read(MAX_UPLOAD_BYTES + 1)
+        if not raw:
+            raise HTTPException(status_code=400, detail="The uploaded file is empty.")
+        if len(raw) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Image is larger than 8 MB.")
 
-    mask_path, overlay_path = create_visuals(image, labels, job_id)
-    total_pixels = int(oil_mask.size)
-    oil_pixels = int(oil_mask.sum())
-    oil_ratio = oil_pixels / max(total_pixels, 1)
+        try:
+            with Image.open(io.BytesIO(raw)) as source:
+                source.verify()
+            with Image.open(io.BytesIO(raw)) as source:
+                if source.width * source.height > MAX_IMAGE_PIXELS:
+                    raise HTTPException(status_code=413, detail="Image dimensions are too large. Maximum is 16 megapixels.")
+                # The trained SAR interface consumes 512x512; downsample before forwarding.
+                image = source.convert("RGB").resize((MODEL_SIZE, MODEL_SIZE), Image.Resampling.BILINEAR)
+        except HTTPException:
+            raise
+        except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
+            raise HTTPException(status_code=400, detail="The uploaded file is not a valid, supported image.")
 
-    class_distribution = {
-        name: round(float((labels == idx).mean() * 100), 3)
-        for idx, name in enumerate(CLASS_NAMES)
-    }
-    confidence = float(oil_probs[oil_mask].mean()) if oil_pixels else float(oil_probs.mean())
+        job_id = uuid.uuid4().hex[:10]
+        try:
+            labels, oil_probs, oil_mask = await predict(image)
+        except RuntimeError as exc:
+            logger.exception("Cloud inference configuration/upstream error for job %s", job_id)
+            missing_config = "not configured" in str(exc).lower()
+            raise HTTPException(
+                status_code=503 if missing_config else 502,
+                detail="Cloud inference is not configured." if missing_config
+                else f"Cloud inference provider failed (reference: {job_id}).",
+            ) from exc
+        except Exception as exc:
+            logger.exception("Unexpected inference error for job %s", job_id)
+            raise HTTPException(status_code=500, detail=f"Unexpected analysis error (reference: {job_id}).") from exc
 
-    origin = DEFAULT_ORIGIN
-    return {
-        "job_id": job_id,
-        "model": "POSEatSea cloud segmentation endpoint",
-        "device": str(DEVICE),
-        "input_size": [MODEL_SIZE, MODEL_SIZE],
-        "oil_detected": bool(oil_ratio > 0.005),
-        "oil_confidence": round(confidence * 100, 2),
-        "oil_pixel_ratio": round(oil_ratio * 100, 3),
-        "estimated_area_km2": None,
-        "area_status": "unavailable_without_georeferencing",
-        "class_distribution": class_distribution,
-        "origin": origin,
-        "origin_status": "demonstration_coordinate_not_image_derived",
-        "drift_track": drift_track(origin["lat"], origin["lon"]),
-        "vessels": vessel_candidates(origin["lat"], origin["lon"]),
-        "ais_status": "synthetic_demonstration_data",
-        "mask_url": f"/media/{mask_path.name}",
-        "overlay_url": f"/media/{overlay_path.name}",
-    }
+        mask_path, overlay_path = create_visuals(image, labels, job_id)
+        total_pixels = int(oil_mask.size)
+        oil_pixels = int(oil_mask.sum())
+        oil_ratio = oil_pixels / max(total_pixels, 1)
+        class_distribution = {
+            name: round(float((labels == idx).mean() * 100), 3)
+            for idx, name in enumerate(CLASS_NAMES)
+        }
+        confidence = float(oil_probs[oil_mask].mean()) if oil_pixels else float(oil_probs.mean())
+        origin = DEFAULT_ORIGIN
+        return {
+            "job_id": job_id,
+            "model": "POSEatSea cloud segmentation endpoint",
+            "device": str(DEVICE),
+            "input_size": [MODEL_SIZE, MODEL_SIZE],
+            "oil_detected": bool(oil_ratio > 0.005),
+            "oil_confidence": round(confidence * 100, 2),
+            "oil_pixel_ratio": round(oil_ratio * 100, 3),
+            "estimated_area_km2": None,
+            "area_status": "unavailable_without_georeferencing",
+            "class_distribution": class_distribution,
+            "origin": origin,
+            "origin_status": "demonstration_coordinate_not_image_derived",
+            "drift_track": drift_track(origin["lat"], origin["lon"]),
+            "vessels": vessel_candidates(origin["lat"], origin["lon"]),
+            "ais_status": "synthetic_demonstration_data",
+            "mask_url": f"/media/{mask_path.name}",
+            "overlay_url": f"/media/{overlay_path.name}",
+        }
+    finally:
+        INFERENCE_LOCK.release()
 
 
 @app.get("/api/vessels")
