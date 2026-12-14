@@ -1,5 +1,6 @@
 from pathlib import Path
 import io
+import logging
 import os
 import uuid
 
@@ -18,6 +19,9 @@ OUTPUTS.mkdir(exist_ok=True)
 
 MAX_UPLOAD_BYTES = 30 * 1024 * 1024
 DEFAULT_ORIGIN = {"lat": 10.50, "lon": 72.50}
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+logger = logging.getLogger("oiltrace.api")
+
 allowed_origins = [
     origin.strip()
     for origin in os.getenv(
@@ -27,7 +31,7 @@ allowed_origins = [
     if origin.strip()
 ]
 
-app = FastAPI(title="OILTRACE API", version="1.0.1")
+app = FastAPI(title="OILTRACE API", version="1.0.2")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
@@ -36,6 +40,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.mount("/media", StaticFiles(directory=str(OUTPUTS)), name="media")
+
+
+@app.get("/")
+def root():
+    return {
+        "name": "OILTRACE API",
+        "status": "online",
+        "health": "/api/health",
+        "docs": "/docs",
+    }
 
 
 @app.get("/api/health")
@@ -96,12 +110,14 @@ async def analyze(file: UploadFile = File(...)):
     job_id = uuid.uuid4().hex[:10]
     try:
         labels, oil_probs, oil_mask = predict(image)
-    except Exception:
-        # Avoid returning internal paths or implementation details to clients.
+    except Exception as exc:
+        # Keep the client response generic, but preserve the full traceback in
+        # Render logs so model download/load/architecture/OOM failures can be diagnosed.
+        logger.exception("Inference failed for job %s (%s)", job_id, type(exc).__name__)
         raise HTTPException(
             status_code=500,
-            detail="Model inference failed. Check the model checkpoint, architecture and backend logs.",
-        )
+            detail=f"Model inference failed (reference: {job_id}). Check backend logs.",
+        ) from exc
 
     mask_path, overlay_path = create_visuals(image, labels, job_id)
     total_pixels = int(oil_mask.size)
@@ -112,8 +128,6 @@ async def analyze(file: UploadFile = File(...)):
         name: round(float((labels == idx).mean() * 100), 3)
         for idx, name in enumerate(CLASS_NAMES)
     }
-    # oil_probs is a 2-D probability map; mean the full map when no oil pixels
-    # are predicted instead of accidentally averaging only one image row.
     confidence = float(oil_probs[oil_mask].mean()) if oil_pixels else float(oil_probs.mean())
 
     # No square-kilometre estimate is returned: uploaded images have no
