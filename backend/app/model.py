@@ -1,6 +1,6 @@
 """Cloud inference adapter for a Hugging Face Inference Endpoint.
 
-Endpoint request: raw image bytes, Content-Type image/png.
+Endpoint request: JSON with a base64 PNG in the inputs field.
 Endpoint JSON response:
 {
   "mask_png_base64": "<grayscale PNG; non-zero pixels indicate oil>",
