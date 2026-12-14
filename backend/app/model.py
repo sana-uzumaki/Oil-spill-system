@@ -1,11 +1,7 @@
-"""Cloud inference adapter for a Hugging Face Inference Endpoint.
+"""Lightweight async adapter for the shared POSEatSea Hugging Face endpoint.
 
-Endpoint request: JSON with a base64 PNG in the inputs field.
-Endpoint JSON response:
-{
-  "mask_png_base64": "<grayscale PNG; non-zero pixels indicate oil>",
-  "confidence_png_base64": "<optional grayscale PNG, 0..255>"
-}
+Tasks: sar (base64 PNG), ais (raw pings or N×11 features), trajectory (8 pings).
+The remote handler swaps model residency and serializes all inference.
 """
 import base64
 import io
