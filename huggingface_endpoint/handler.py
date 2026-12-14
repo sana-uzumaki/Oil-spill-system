@@ -23,6 +23,7 @@ FEATURE_ORDER = [
     "course_diff", "rot_diff", "speed_diff", "lat_diff", "long_diff",
 ]
 AE_THRESHOLD = 1.104481
+MAX_AIS_ROWS = 30000
 LAT_MIN, LAT_MAX = -20.565386666666665, -20.05773333333333
 LON_MIN, LON_MAX = 57.725333333333325, 58.37872
 SPEED_MAX = 19.3
@@ -169,6 +170,8 @@ class EndpointHandler:
             pings = data.get("pings")
             if not isinstance(pings, list) or not pings:
                 raise ValueError("AIS requires either an N×11 features matrix or a non-empty raw pings list.")
+            if len(pings) > MAX_AIS_ROWS:
+                raise ValueError(f"AIS request exceeds the {MAX_AIS_ROWS}-ping safety limit.")
             indexed = sorted(
                 enumerate(pings),
                 key=lambda pair: (str(pair[1].get("mmsi", "0")), str(pair[1].get("timestamp", ""))),
@@ -202,6 +205,8 @@ class EndpointHandler:
             features = np.asarray(rows, dtype=np.float64)
         if features.ndim != 2 or features.shape[1] != 11 or not len(features):
             raise ValueError("AIS input must produce a non-empty matrix with 11 columns in documented FEATURE_ORDER.")
+        if len(features) > MAX_AIS_ROWS or not np.isfinite(features).all():
+            raise ValueError("AIS input exceeds the row limit or contains non-finite values.")
         model, scaler = bundle
         scaled = scaler.transform(features)
         x = torch.as_tensor(scaled, dtype=torch.float32, device=self.device)
@@ -250,6 +255,8 @@ class EndpointHandler:
             rows.append([float(p[k]) for k in required])
 
         seq = np.asarray(rows, dtype=np.float64)
+        if not np.isfinite(seq).all():
+            raise ValueError("Trajectory history contains non-finite values.")
         lat, lon, speed, course, rot = [seq[:, i] for i in range(5)]
         outside = [
             i for i, (la, lo) in enumerate(zip(lat, lon))
@@ -262,6 +269,8 @@ class EndpointHandler:
         if all(p.get("timestamp") for p in history):
             from datetime import datetime
             stamps = [datetime.fromisoformat(str(p["timestamp"]).replace("Z", "+00:00")) for p in history]
+            if any(stamps[i] <= stamps[i-1] for i in range(1, len(stamps))):
+                raise ValueError("Trajectory timestamps must be strictly chronological.")
             gaps = sorted((stamps[i] - stamps[i-1]).total_seconds() for i in range(1, len(stamps)))
             median_gap = gaps[len(gaps)//2]
             if median_gap > 150:
