@@ -48,14 +48,11 @@ def _decode_png(value: str, field: str) -> np.ndarray:
     except Exception as exc:
         raise RuntimeError(f"Cloud model returned an invalid {field} PNG.") from exc
 
-async def predict(image: Image.Image):
+async def _call_endpoint(payload: dict) -> dict:
     endpoint, token = _endpoint_config()
-    buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
-    image_payload = base64.b64encode(buffer.getvalue()).decode("ascii")
     response = await _client().post(
         endpoint,
-        json={"inputs": image_payload},
+        json=payload,
         headers={
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
@@ -63,14 +60,22 @@ async def predict(image: Image.Image):
         },
     )
     if response.status_code >= 400:
-        excerpt = response.text[:500].replace("\\n", " ")
+        excerpt = response.text[:500].replace("\n", " ")
         raise RuntimeError(f"Hugging Face endpoint returned HTTP {response.status_code}: {excerpt}")
     try:
-        payload = response.json()
+        result = response.json()
     except ValueError as exc:
         raise RuntimeError("Hugging Face endpoint did not return JSON.") from exc
-    if not isinstance(payload, dict):
+    if not isinstance(result, dict):
         raise RuntimeError("Unexpected cloud model response format.")
+    return result
+
+
+async def predict(image: Image.Image):
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    image_payload = base64.b64encode(buffer.getvalue()).decode("ascii")
+    payload = await _call_endpoint({"task": "sar", "inputs": image_payload})
     mask = _decode_png(payload.get("mask_png_base64"), "mask_png_base64")
     if "confidence_png_base64" in payload:
         confidence = _decode_png(payload["confidence_png_base64"], "confidence_png_base64")
@@ -85,3 +90,15 @@ async def predict(image: Image.Image):
     oil_mask = mask > 0
     labels = oil_mask.astype(np.uint8)
     return labels, oil_probs, oil_mask
+
+
+async def score_ais(features):
+    """Send an already engineered N×11 matrix in the model's exact feature order."""
+    return await _call_endpoint({"task": "ais", "features": features})
+
+
+async def predict_trajectory(history, actual_next=None):
+    payload = {"task": "trajectory", "history": history}
+    if actual_next is not None:
+        payload["actual_next"] = actual_next
+    return await _call_endpoint(payload)
