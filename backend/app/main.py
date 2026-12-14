@@ -205,7 +205,7 @@ async def ais_score_track(payload: dict = Body(...)):
         )
     await INFERENCE_LOCK.acquire()
     try:
-        result = await score_ais(features if features is not None else {"pings": pings})
+        result = await score_ais(features=features, pings=pings)
         return result
     except RuntimeError as exc:
         logger.exception("Cloud AIS inference failed")
