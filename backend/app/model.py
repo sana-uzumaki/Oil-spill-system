@@ -48,13 +48,30 @@ async def _run(messages, image_data=None, max_tokens=700):
         raise RuntimeError(f"Cloudflare Workers AI returned HTTP {response.status_code}: {excerpt}")
     try:
         body = response.json()
-        result = body.get("result", {})
-        text = result.get("response") if isinstance(result, dict) else None
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError("Missing result.response")
-        return text.strip()
-    except (ValueError, AttributeError) as exc:
-        raise RuntimeError("Cloudflare Workers AI returned an unexpected response.") from exc
+    except ValueError as exc:
+        raise RuntimeError("Cloudflare Workers AI returned a non-JSON HTTP response.") from exc
+
+    result = body.get("result")
+    generated = None
+    if isinstance(result, dict):
+        # Cloudflare model adapters do not all use the same output envelope.
+        generated = result.get("response")
+        if not isinstance(generated, str) or not generated.strip():
+            choices = result.get("choices")
+            if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                generated = choices[0].get("text")
+                if not isinstance(generated, str) or not generated.strip():
+                    message = choices[0].get("message")
+                    if isinstance(message, dict):
+                        generated = message.get("content")
+    if not isinstance(generated, str) or not generated.strip():
+        # Avoid logging credentials, image payloads, or the full provider response.
+        result_keys = sorted(result.keys()) if isinstance(result, dict) else []
+        raise RuntimeError(
+            "Cloudflare Workers AI response had no supported text field "
+            f"(result keys: {', '.join(result_keys) or 'none'})."
+        )
+    return generated.strip()
 
 
 def _json_from_text(text):
@@ -129,7 +146,6 @@ async def analyze_image(image: Image.Image):
     try:
         result = await _parse_or_repair(raw, schema)
     except RuntimeError:
-        # Fail closed: a formatting failure must not be presented as a detection.
         result = {
             "classification": "inconclusive",
             "confidence_percent": 0,
