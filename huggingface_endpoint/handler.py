@@ -26,7 +26,7 @@ class EndpointHandler:
             in_channels=3,
             classes=5,
         )
-        checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
+        checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
         if isinstance(checkpoint, dict):
             state = checkpoint.get("state_dict", checkpoint.get("model_state_dict", checkpoint))
         else:
@@ -37,11 +37,9 @@ class EndpointHandler:
                 continue
             name = key.removeprefix("module.").removeprefix("model.")
             cleaned[name] = value
-        missing, unexpected = self.model.load_state_dict(cleaned, strict=False)
-        if len(missing) > 20:
-            raise RuntimeError(f"Checkpoint architecture mismatch: {len(missing)} missing tensors")
+        self.model.load_state_dict(cleaned, strict=True)
         self.model.to(self.device).eval()
-        print(f"POSEatSea loaded on {self.device}; missing={len(missing)}, unexpected={len(unexpected)}")
+        print(f"POSEatSea loaded on {self.device} with strict checkpoint validation")
 
     def __call__(self, data):
         if not isinstance(data, dict) or not isinstance(data.get("inputs"), str):
@@ -50,9 +48,6 @@ class EndpointHandler:
         with Image.open(io.BytesIO(image_bytes)) as source:
             image = source.convert("RGB").resize((MODEL_SIZE, MODEL_SIZE), Image.Resampling.BILINEAR)
         array = np.asarray(image, dtype=np.float32) / 255.0
-        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-        array = (array - mean) / std
         tensor = torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0).to(self.device)
         with torch.inference_mode():
             probabilities = torch.softmax(self.model(tensor), dim=1)[0]
