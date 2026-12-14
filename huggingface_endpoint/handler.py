@@ -161,11 +161,47 @@ class EndpointHandler:
         }
 
     def _ais(self, bundle, data):
-        features = np.asarray(data.get("features"), dtype=np.float64)
-        if features.ndim == 1:
-            features = features.reshape(1, -1)
+        if data.get("features") is not None:
+            features = np.asarray(data["features"], dtype=np.float64)
+            if features.ndim == 1:
+                features = features.reshape(1, -1)
+        else:
+            pings = data.get("pings")
+            if not isinstance(pings, list) or not pings:
+                raise ValueError("AIS requires either an N×11 features matrix or a non-empty raw pings list.")
+            indexed = sorted(
+                enumerate(pings),
+                key=lambda pair: (str(pair[1].get("mmsi", "0")), str(pair[1].get("timestamp", ""))),
+            )
+            rows = [None] * len(pings)
+            previous = {}
+            for original_index, ping in indexed:
+                required = ("speed", "course", "rot", "msg_type", "status", "accuracy", "latitude", "longitude")
+                if any(k not in ping for k in required):
+                    raise ValueError("Raw AIS pings require mmsi, speed, course, rot, msg_type, status, accuracy, latitude and longitude.")
+                vessel = str(ping.get("mmsi", "0"))
+                current = {k: float(ping[k]) for k in required}
+                prior = previous.get(vessel)
+                if prior is None:
+                    diffs = [0.0] * 5
+                else:
+                    diffs = [
+                        current["course"] - prior["course"],
+                        current["rot"] - prior["rot"],
+                        current["speed"] - prior["speed"],
+                        current["latitude"] - prior["latitude"],
+                        current["longitude"] - prior["longitude"],
+                    ]
+                diffs[0] = ((diffs[0] + 180.0) % 360.0) - 180.0
+                rows[original_index] = [
+                    current["speed"], current["course"], current["rot"],
+                    current["msg_type"], current["status"], current["accuracy"],
+                    *diffs,
+                ]
+                previous[vessel] = current
+            features = np.asarray(rows, dtype=np.float64)
         if features.ndim != 2 or features.shape[1] != 11 or not len(features):
-            raise ValueError("AIS requires a non-empty features matrix with 11 columns in documented FEATURE_ORDER.")
+            raise ValueError("AIS input must produce a non-empty matrix with 11 columns in documented FEATURE_ORDER.")
         model, scaler = bundle
         scaled = scaler.transform(features)
         x = torch.as_tensor(scaled, dtype=torch.float32, device=self.device)
