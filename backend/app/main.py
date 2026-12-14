@@ -31,7 +31,7 @@ allowed_origins = [
     if origin.strip()
 ]
 
-app = FastAPI(title="OILTRACE API", version="1.0.2")
+app = FastAPI(title="OILTRACE API", version="1.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
@@ -54,10 +54,13 @@ def root():
 
 @app.get("/api/health")
 def health():
+    configured = bool(os.getenv("HF_ENDPOINT_URL") and os.getenv("HF_TOKEN"))
     return {
-        "status": "ok",
+        "status": "ok" if configured else "degraded",
+        "inference": "huggingface_endpoint",
+        "endpoint_configured": configured,
         "device": str(DEVICE),
-        "model": "POSEatSea / best_sar_model.pth",
+        "model": "POSEatSea cloud segmentation endpoint",
     }
 
 
@@ -110,13 +113,19 @@ async def analyze(file: UploadFile = File(...)):
     job_id = uuid.uuid4().hex[:10]
     try:
         labels, oil_probs, oil_mask = predict(image)
+    except RuntimeError as exc:
+        logger.exception("Cloud inference configuration/upstream error for job %s", job_id)
+        missing_config = "not configured" in str(exc).lower()
+        raise HTTPException(
+            status_code=503 if missing_config else 502,
+            detail="Cloud inference is not configured." if missing_config
+            else f"Cloud inference provider failed (reference: {job_id}).",
+        ) from exc
     except Exception as exc:
-        # Keep the client response generic, but preserve the full traceback in
-        # Render logs so model download/load/architecture/OOM failures can be diagnosed.
-        logger.exception("Inference failed for job %s (%s)", job_id, type(exc).__name__)
+        logger.exception("Unexpected inference error for job %s", job_id)
         raise HTTPException(
             status_code=500,
-            detail=f"Model inference failed (reference: {job_id}). Check backend logs.",
+            detail=f"Unexpected analysis error (reference: {job_id}).",
         ) from exc
 
     mask_path, overlay_path = create_visuals(image, labels, job_id)
@@ -130,12 +139,10 @@ async def analyze(file: UploadFile = File(...)):
     }
     confidence = float(oil_probs[oil_mask].mean()) if oil_pixels else float(oil_probs.mean())
 
-    # No square-kilometre estimate is returned: uploaded images have no
-    # guaranteed geographic pixel scale or georeferencing metadata.
     origin = DEFAULT_ORIGIN
     return {
         "job_id": job_id,
-        "model": "POSEatSea best_sar_model.pth",
+        "model": "POSEatSea cloud segmentation endpoint",
         "device": str(DEVICE),
         "input_size": [MODEL_SIZE, MODEL_SIZE],
         "oil_detected": bool(oil_ratio > 0.005),
