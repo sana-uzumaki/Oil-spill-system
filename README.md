@@ -8,7 +8,7 @@ React + FastAPI prototype for satellite-image oil-spill analysis and maritime in
 - Cloud inference through a private Hugging Face Inference Endpoint.
 - No PyTorch, torchvision, segmentation-models-pytorch, or model checkpoint is loaded on Render.
 
-The API forwards uploaded image bytes to the configured Hugging Face endpoint. The endpoint must run the trained oil-spill segmentation model and return the mask contract below. Model RAM and inference compute stay off the 512 MB Render service.
+The API is a lightweight cloud proxy: it validates and downsamples uploads, then forwards them to Hugging Face. Render does not load PyTorch or model checkpoints. A process-wide lock permits exactly one active model run; overlapping requests receive HTTP 429. Uploads are capped at 8 MB and 16 megapixels.
 
 ## Hugging Face endpoint setup
 1. Open the Hugging Face model repository that contains best_sar_model.pth (currently 23f2003521/poseatsea-weights).
@@ -51,14 +51,20 @@ Set VITE_API_BASE_URL=http://localhost:8000 in the frontend environment for loca
 ## Deployment
 Render start command:
 
-    uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
 
 Set the Render health check path to /api/health.
 
-The Render API only handles image validation, HTTPS forwarding, and mask rendering. Cloud endpoint cost, availability, latency, and cold starts depend on the Hugging Face endpoint plan and hardware.
+The Render API only handles image validation, HTTPS forwarding, and mask rendering. Keep Render at one instance and one Uvicorn worker: the lock is process-local, so multiple instances create independent slots. Cloud endpoint cost, availability, latency, and cold starts depend on the Hugging Face endpoint plan and hardware.
 
 ## Important limitations
 - The endpoint model must be trained and validated for the actual input imagery (for example, Sentinel-1 VV/VH SAR). An ordinary vision/chat model such as Grok can describe an image but does not replace pixel-level segmentation.
 - The API does not estimate square kilometres without georeferencing and ground sampling distance.
 - Origin, drift and vessel candidates remain demonstration data; they are not derived from the image or live AIS.
 - Predictions require human review and are not proof of an oil spill or vessel responsibility.
+
+## Model source and validation warning
+
+The model implementation and reference checkpoints are in [23f2003521/SIH2026](https://github.com/23f2003521/SIH2026). The AIS autoencoder requires its matching `StandardScaler`; the trajectory model requires exactly eight ordered pings and is valid only in its Mauritius training AOI.
+
+**Important SAR checkpoint caveat:** the source repository's `deploy/DEPLOY.md` explicitly reports that the currently published `best_sar_model.pth` has an untrained decoder/segmentation head and produces incoherent masks. An endpoint built from that checkpoint is not a validated oil detector. Replace and validate the checkpoint before treating SAR outputs as meaningful. This Render integration currently proxies SAR only; AIS and trajectory cloud endpoints are not yet wired into this frontend.
